@@ -1,10 +1,9 @@
 import streamlit as st
-import gspread
 import pandas as pd
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
-from concurrent.futures import ThreadPoolExecutor
 import io
+import time
 
 # Configuración básica de la página
 st.set_page_config(
@@ -14,17 +13,15 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# Estilos CSS: Oculta la barra superior (lápiz, github, share, menús)
+# Estilos CSS: Oculta la barra superior de desarrollo y menús
 st.markdown("""
     <style>
-    /* Ocultar barra superior de desarrollo, lápiz, menús y pie de página */
     header {visibility: hidden; height: 0%;}
     [data-testid="stToolbar"] {visibility: hidden; display: none !important;}
     #MainMenu {visibility: hidden; display: none !important;}
     footer {visibility: hidden; display: none !important;}
     .stDeployButton {display: none !important;}
     
-    /* Centrado y diseño responsivo */
     .block-container { padding-top: 1.5rem; max-width: 650px; }
     div[data-testid="stMetricValue"] { font-size: 1.5rem; }
     </style>
@@ -40,6 +37,20 @@ def obtener_pin_defecto(rut_normalizado):
         return rut_normalizado[-5:-1]
     return rut_normalizado
 
+def leer_valores_con_reintento(sheets_service, file_id, reintentos=3):
+    for intento in range(reintentos):
+        try:
+            res = sheets_service.spreadsheets().values().get(
+                spreadsheetId=file_id,
+                range="A1:AZ250"
+            ).execute()
+            return res.get('values', [])
+        except Exception as e:
+            if intento < reintentos - 1:
+                time.sleep(1.5 * (intento + 1))
+            else:
+                raise e
+
 @st.cache_data(ttl=900)  # Mantiene las evaluaciones en memoria RAM por 15 minutos
 def cargar_datos_desde_drive():
     scopes = [
@@ -47,27 +58,32 @@ def cargar_datos_desde_drive():
         "https://www.googleapis.com/auth/drive.readonly"
     ]
     creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=scopes)
-    gc = gspread.authorize(creds)
     drive_service = build('drive', 'v3', credentials=creds)
+    sheets_service = build('sheets', 'v4', credentials=creds)
 
     folder_id = st.secrets["FOLDER_ID"]
     
-    # 1. Explorar recursivamente las subcarpetas (TEÓRICOS y PRACTICOS)
-    def listar_archivos(f_id):
+    # 1. Explorar recursivamente las subcarpetas conservando su nombre de origen
+    def listar_archivos(f_id, carpeta_origen=""):
         archivos = []
         q_files = f"'{f_id}' in parents and trashed=false"
-        res_files = drive_service.files().list(q=q_files, fields="files(id, name, mimeType)").execute()
+        res_files = drive_service.files().list(
+            q=q_files,
+            pageSize=100,
+            fields="files(id, name, mimeType)"
+        ).execute()
         
         for f in res_files.get('files', []):
             if f.get('mimeType') == 'application/vnd.google-apps.folder':
-                archivos.extend(listar_archivos(f['id']))
+                archivos.extend(listar_archivos(f['id'], f['name']))
             else:
+                f['carpeta_origen'] = carpeta_origen
                 archivos.append(f)
         return archivos
 
     todos_los_archivos = listar_archivos(folder_id)
 
-    # 2. Cargar contraseñas del archivo contraseñas_app
+    # 2. Cargar contraseñas desde contraseñas_app
     mapa_claves = {}
     archivos_evaluaciones = []
 
@@ -76,8 +92,7 @@ def cargar_datos_desde_drive():
         if "contrase" in nombre or "clave" in nombre or "password" in nombre:
             try:
                 if arch.get('mimeType') == 'application/vnd.google-apps.spreadsheet':
-                    sh = gc.open_by_key(arch['id']).sheet1
-                    filas = sh.get_all_values()
+                    filas = leer_valores_con_reintento(sheets_service, arch['id'])
                     if len(filas) >= 2:
                         header = [str(h).strip().lower() for h in filas[0]]
                         idx_c = next((i for i, h in enumerate(header) if "correo" in h or "email" in h or "mail" in h), 0)
@@ -106,112 +121,105 @@ def cargar_datos_desde_drive():
             if "CONSOLIDADO" not in arch['name'].upper() and arch.get('mimeType') == 'application/vnd.google-apps.spreadsheet':
                 archivos_evaluaciones.append(arch)
 
-    # 3. Procesar hojas de evaluaciones en paralelo para máxima velocidad
+    # 3. Leer todas las planillas secuencialmente con la API directa
     cols_base = ["n°", "rut", "apellido paterno", "apellido materno", "nombres", "correo", "email"]
+    alumnos = {}
+    hojas_con_error = []
 
-    def procesar_archivo(arch):
+    for arch in archivos_evaluaciones:
         nombre_hoja = arch['name']
-        es_practico = "PRACTICO" in nombre_hoja.upper()
+        carpeta_origen = arch.get('carpeta_origen', '')
+        
+        es_practico = any(
+            palabra in texto.upper()
+            for palabra in ("PRACTICO", "PRÁCTICO")
+            for texto in (carpeta_origen, nombre_hoja)
+        )
         categoria = "Práctico" if es_practico else "Teórico"
+        
         nombre_limpio = (
             nombre_hoja.replace("2026_C2_NOTAS PARA DOCENTES_", "")
                        .replace("TEORICO_", "")
+                       .replace("TEÓRICO_", "")
                        .replace("PRACTICO_", "")
+                       .replace("PRÁCTICO_", "")
                        .strip()
         )
 
         try:
-            sh = gc.open_by_key(arch['id']).sheet1
-            filas = sh.get_all_values()
+            filas = leer_valores_con_reintento(sheets_service, arch['id'])
             if len(filas) < 2:
-                return None
-            return {
-                "nombre_limpio": nombre_limpio,
-                "categoria": categoria,
-                "filas": filas
-            }
+                continue
+
+            headers = filas[0]
+            idx_rut = -1
+            idx_correo = -1
+            idx_nom = -1
+            idx_ap_pat = -1
+            cols_eval = []
+
+            for col_idx, h in enumerate(headers):
+                hl = str(h).strip().lower()
+                if "rut" in hl and idx_rut == -1: idx_rut = col_idx
+                elif ("correo" in hl or "email" in hl) and idx_correo == -1: idx_correo = col_idx
+                elif "nombres" in hl and idx_nom == -1: idx_nom = col_idx
+                elif "apellido paterno" in hl and idx_ap_pat == -1: idx_ap_pat = col_idx
+                elif hl not in cols_base and hl != "":
+                    cols_eval.append((col_idx, str(h).strip()))
+
+            for fila in filas[1:]:
+                if idx_rut == -1 or len(fila) <= idx_rut:
+                    continue
+                
+                rut_raw = fila[idx_rut]
+                rut_norm = normalizar_rut(rut_raw)
+                if not rut_norm:
+                    continue
+
+                if rut_norm not in alumnos:
+                    nombre_completo = ""
+                    if idx_nom != -1 and idx_ap_pat != -1 and len(fila) > max(idx_nom, idx_ap_pat):
+                        nombre_completo = f"{fila[idx_nom].strip()} {fila[idx_ap_pat].strip()}"
+                    
+                    email_alumno = fila[idx_correo].strip().lower() if idx_correo != -1 and len(fila) > idx_correo else ""
+                    pin_final = mapa_claves.get(email_alumno, obtener_pin_defecto(rut_norm))
+
+                    alumnos[rut_norm] = {
+                        "rut_completo": rut_raw,
+                        "nombre": nombre_completo,
+                        "correo": email_alumno,
+                        "pin": pin_final,
+                        "notas": []
+                    }
+
+                detalles_materia = []
+                for c_idx, c_name in cols_eval:
+                    if c_idx < len(fila):
+                        val = str(fila[c_idx]).strip().replace(",", ".")
+                        if val.upper() == "P":
+                            detalles_materia.append({"item": c_name, "nota": "Pendiente (P)"})
+                        elif val not in ["", "0", "0.0"]:
+                            detalles_materia.append({"item": c_name, "nota": val})
+
+                if detalles_materia:
+                    alumnos[rut_norm]["notas"].append({
+                        "materia": nombre_limpio,
+                        "tipo": categoria,
+                        "detalles": detalles_materia
+                    })
+
         except Exception:
-            return None
+            hojas_con_error.append(nombre_limpio)
 
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        resultados = list(executor.map(procesar_archivo, archivos_evaluaciones))
-
-    alumnos = {}
-
-    for res in resultados:
-        if not res:
-            continue
-
-        nombre_limpio = res["nombre_limpio"]
-        categoria = res["categoria"]
-        filas = res["filas"]
-        headers = filas[0]
-
-        idx_rut = -1
-        idx_correo = -1
-        idx_nom = -1
-        idx_ap_pat = -1
-        cols_eval = []
-
-        for col_idx, h in enumerate(headers):
-            hl = str(h).strip().lower()
-            if hl == "rut": idx_rut = col_idx
-            elif "correo" in hl or "email" in hl: idx_correo = col_idx
-            elif "nombres" in hl: idx_nom = col_idx
-            elif "apellido paterno" in hl: idx_ap_pat = col_idx
-            elif hl not in cols_base and hl != "":
-                cols_eval.append((col_idx, str(h).strip()))
-
-        for fila in filas[1:]:
-            if idx_rut == -1 or len(fila) <= idx_rut:
-                continue
-            
-            rut_raw = fila[idx_rut]
-            rut_norm = normalizar_rut(rut_raw)
-            if not rut_norm:
-                continue
-
-            if rut_norm not in alumnos:
-                nombre_completo = ""
-                if idx_nom != -1 and idx_ap_pat != -1 and len(fila) > max(idx_nom, idx_ap_pat):
-                    nombre_completo = f"{fila[idx_nom].strip()} {fila[idx_ap_pat].strip()}"
-                
-                email_alumno = fila[idx_correo].strip().lower() if idx_correo != -1 and len(fila) > idx_correo else ""
-                
-                # Asignar PIN desde el archivo cargado (o 4 dígitos de RUT como respaldo)
-                pin_final = mapa_claves.get(email_alumno, obtener_pin_defecto(rut_norm))
-
-                alumnos[rut_norm] = {
-                    "rut_completo": rut_raw,
-                    "nombre": nombre_completo,
-                    "correo": email_alumno,
-                    "pin": pin_final,
-                    "notas": []
-                }
-
-            detalles_materia = []
-            for c_idx, c_name in cols_eval:
-                if c_idx < len(fila):
-                    val = str(fila[c_idx]).strip().replace(",", ".")
-                    if val not in ["", "0", "0.0", "p", "P"]:
-                        detalles_materia.append({"item": c_name, "nota": val})
-
-            if detalles_materia:
-                alumnos[rut_norm]["notas"].append({
-                    "materia": nombre_limpio,
-                    "tipo": categoria,
-                    "detalles": detalles_materia
-                })
-
-    return alumnos
+    return alumnos, hojas_con_error
 
 # ==========================================
 # INTERFAZ Y SESIÓN DE USUARIO
 # ==========================================
-if "user" not in st.session_state:
-    st.session_state.user = None
+if "user_rut" not in st.session_state:
+    st.session_state.user_rut = None
 
-if not st.session_state.user:
+if not st.session_state.user_rut:
     st.markdown("<h2 style='text-align: center; margin-bottom: 0.2rem;'>Portal de Calificaciones</h2>", unsafe_allow_html=True)
     st.markdown("<p style='text-align: center; color: #64748b; font-size: 0.95rem;'>Consulta tu registro académico</p>", unsafe_allow_html=True)
     
@@ -224,21 +232,21 @@ if not st.session_state.user:
             if not user_input or not pin_input:
                 st.warning("Por favor completa ambos campos.")
             else:
-                with st.spinner("Sincronizando registros con Drive..."):
-                    db_alumnos = cargar_datos_desde_drive()
+                with st.spinner("Sincronizando todas las planillas con Drive..."):
+                    db_alumnos, errores = cargar_datos_desde_drive()
                 
                 ingreso_norm = normalizar_rut(user_input)
                 ingreso_correo = user_input.strip().lower()
                 
-                alumno_encontrado = None
+                rut_encontrado = None
                 for rut_k, datos in db_alumnos.items():
                     if rut_k == ingreso_norm or datos["correo"] == ingreso_correo:
-                        alumno_encontrado = datos
+                        rut_encontrado = rut_k
                         break
 
-                if alumno_encontrado:
-                    if alumno_encontrado["pin"] == pin_input.strip():
-                        st.session_state.user = alumno_encontrado
+                if rut_encontrado:
+                    if db_alumnos[rut_encontrado]["pin"] == pin_input.strip():
+                        st.session_state.user_rut = rut_encontrado
                         st.rerun()
                     else:
                         st.error("PIN o clave incorrecta.")
@@ -246,14 +254,26 @@ if not st.session_state.user:
                     st.error("No se encontró ningún estudiante con ese identificador.")
 
 else:
-    u = st.session_state.user
+    db_alumnos, errores = cargar_datos_desde_drive()
+    u = db_alumnos.get(st.session_state.user_rut)
+
+    if not u:
+        st.session_state.user_rut = None
+        st.rerun()
+
+    if errores:
+        st.warning(f"No se pudieron cargar temporalmente las siguientes hojas: {', '.join(errores)}. Pulsa 'Recargar' en unos segundos.")
+
     c_izq, c_der = st.columns([3, 1])
     with c_izq:
         st.subheader(f"👋 {u['nombre']}")
         st.caption(f"RUT: {u['rut_completo']} | {u['correo']}")
     with c_der:
         if st.button("Cerrar sesión", use_container_width=True):
-            st.session_state.user = None
+            st.session_state.user_rut = None
+            st.rerun()
+        if st.button("🔄 Recargar", use_container_width=True, help="Forzar lectura nueva desde Drive"):
+            st.cache_data.clear()
             st.rerun()
 
     st.markdown("---")
@@ -267,7 +287,7 @@ else:
             if not lista:
                 st.write("Sin registros disponibles en esta categoría.")
                 return
-            for m in lista:
+            for m in sorted(lista, key=lambda x: x['materia']):
                 with st.expander(f"**{m['materia']}**", expanded=True):
                     for d in m["detalles"]:
                         col1, col2 = st.columns([3, 1])
